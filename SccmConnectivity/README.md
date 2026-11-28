@@ -5,7 +5,8 @@ Manager (SCCM/MECM). It covers the management points (MP), distribution
 points (DP), software update points (SUP), the site server, the time,
 the boundaries and the connection history.
 
-The script **makes no changes**. It uses only parts that are built into
+The script **makes no changes**. To repair the problems that it finds, use
+[Repair-SccmClient](../SccmClientRepair/README.md). It uses only parts that are built into
 Windows: CIM/WMI, the registry, ADSI, .NET and `w32tm.exe`.
 It does **not** install or import modules from the internet.
 

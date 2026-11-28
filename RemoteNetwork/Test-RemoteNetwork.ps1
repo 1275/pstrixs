@@ -81,8 +81,10 @@ $ErrorActionPreference = 'Stop'
 $Invariant = [Globalization.CultureInfo]::InvariantCulture
 
 #region ------------------------------------------------------------- Constants
-# Description patterns of VPN adapters.
-$VpnAdapterPatterns = @('*WAN Miniport*', '*AnyConnect*', '*Cisco Secure Client*', '*PANGP*', '*GlobalProtect*', '*Fortinet*',
+# Description patterns of VPN adapters of other vendors. (A Windows VPN is found
+# with Get-VpnConnection: the hidden "WAN Miniport" adapters can show "Up"
+# without a connection, so they are not used.)
+$VpnAdapterPatterns = @('*AnyConnect*', '*Cisco Secure Client*', '*PANGP*', '*GlobalProtect*', '*Fortinet*',
     '*FortiClient*', '*Juniper*', '*Pulse Secure*', '*Ivanti*', '*Zscaler*', '*WireGuard*', '*Wintun*', '*TAP-Windows*',
     '*OpenVPN*', '*Check Point*', '*SonicWall*', '*NetExtender*', '*F5 *', '*Array Networks*', '*NordLynx*', '*Tailscale*')
 
@@ -316,8 +318,20 @@ $isSystem = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq '
 Write-Section '1. Location'
 $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue)
 $vpnAdapters = @($adapters | Where-Object { Test-WildcardMatch ([string]$_.InterfaceDescription) $VpnAdapterPatterns })
-$vpnUp = @($vpnAdapters | Where-Object { $_.Status -eq 'Up' })
-$vpnIndexes = @($vpnAdapters | ForEach-Object { $_.ifIndex })
+$vpnIndexes = New-Object System.Collections.Generic.List[int]
+$vpnUp = New-Object System.Collections.Generic.List[string]   # names of connected VPNs
+foreach ($a in $vpnAdapters) {
+    [void]$vpnIndexes.Add([int]$a.ifIndex)
+    if ($a.Status -eq 'Up') { $vpnUp.Add([string]$a.Name) }
+}
+# Windows VPN profiles: a connected profile has an interface with the same name.
+$vpnProfiles = @(@(Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue) + @(Get-VpnConnection -ErrorAction SilentlyContinue) | Where-Object { $_ })
+foreach ($v in @($vpnProfiles | Where-Object { [string]$_.ConnectionStatus -eq 'Connected' })) {
+    $vpnUp.Add([string]$v.Name)
+    foreach ($ifc in @(Get-NetIPInterface -InterfaceAlias $v.Name -ErrorAction SilentlyContinue)) {
+        if (-not $vpnIndexes.Contains([int]$ifc.ifIndex)) { $vpnIndexes.Add([int]$ifc.ifIndex) }
+    }
+}
 
 $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)
 if ($profiles.Count -gt 0) {
@@ -362,7 +376,6 @@ if ($wlan.Found -and $wlan.Output -match '(?i)SSID') {
 
 #region =========================================================== 2. VPN
 Write-Section '2. VPN'
-$vpnProfiles = @(@(Get-VpnConnection -AllUserConnection -ErrorAction SilentlyContinue) + @(Get-VpnConnection -ErrorAction SilentlyContinue) | Where-Object { $_ })
 if ($vpnProfiles.Count -gt 0) {
     Add-Result 'VPN' 'Windows VPN profiles' 'INFO' "$($vpnProfiles.Count) profile(s)."
     Write-Table ($vpnProfiles | Select-Object Name, ServerAddress, TunnelType, ConnectionStatus, SplitTunneling, AuthenticationMethod, DnsSuffix, AllUserConnection)
@@ -370,10 +383,10 @@ if ($vpnProfiles.Count -gt 0) {
 else { Add-Result 'VPN' 'Windows VPN profiles' 'INFO' 'None.' }
 
 if ($vpnAdapters.Count -gt 0) {
-    $shown = @($vpnAdapters | Where-Object { $_.Status -eq 'Up' -or $_.InterfaceDescription -notlike '*WAN Miniport*' })
-    if ($shown.Count -gt 0) { Write-Table ($shown | Select-Object Name, InterfaceDescription, Status, ifIndex) }
+    Add-Result 'VPN' 'VPN adapters (other vendors)' 'INFO' "$($vpnAdapters.Count) adapter(s):"
+    Write-Table ($vpnAdapters | Select-Object Name, InterfaceDescription, Status, ifIndex)
 }
-if ($vpnUp.Count -gt 0) { Add-Result 'VPN' 'VPN connection' 'PASS' "Connected: $(@($vpnUp | ForEach-Object { $_.Name }) -join ', ')." }
+if ($vpnUp.Count -gt 0) { Add-Result 'VPN' 'VPN connection' 'PASS' "Connected: $(@($vpnUp | Select-Object -Unique) -join ', ')." }
 else { Add-Result 'VPN' 'VPN connection' 'INFO' 'No VPN adapter is connected.' }
 
 # RasClient errors (Windows VPN), Application log.

@@ -280,7 +280,11 @@ function Invoke-ChainCheck {
         else { $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::Online }
         $ok = $chain.Build($Cert)
         $status = @($chain.ChainStatus | ForEach-Object { [string]$_.Status } | Select-Object -Unique)
-        $elements = @($chain.ChainElements | ForEach-Object { $_.Certificate })
+        # Copies of the chain certificates: they stay usable after the chain is disposed
+        # (in PowerShell 7, X509Chain.Dispose also disposes the element certificates).
+        $elements = @($chain.ChainElements | ForEach-Object {
+                New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (, $_.Certificate.RawData)
+            })
         $root = ''
         if ($elements.Count -gt 0) { $root = $elements[$elements.Count - 1].Subject }
         return [pscustomobject]@{ Ok = $ok; Status = $status; Root = $root; Elements = $elements }
