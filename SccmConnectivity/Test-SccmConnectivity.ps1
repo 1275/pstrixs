@@ -18,42 +18,60 @@
          - SMS certificates (expiry), PKI client authentication certificate.
          - Last CcmEval result.
 
-      2. Time
+      2. Client and Windows health
+         - Services that the client needs (WMI, BITS, CryptSvc, Windows Update).
+         - Provisioning mode and SystemTaskExcludes (left over after OSD:
+           the client then does not request policy).
+         - WMI repository consistency (winmgmt /verifyrepository).
+         - Pending reboot (Windows and ConfigMgr client).
+         - Free disk space and the client cache (size, use).
+         - Result of the last ccmsetup run.
+
+      3. Time
          - Local time, time zone, W32Time service, time source.
          - Time difference to a domain controller (w32tm /stripchart).
-         - Time difference to each MP (HTTP "Date" header) in section 4.
+         - Time difference to each MP (HTTP "Date" header) in section 5.
          Kerberos and ConfigMgr authentication fail at about 5 minutes.
 
-      3. Network and boundaries
-         - Domain, AD site, IPv4 addresses and subnet IDs.
+      4. Network and boundaries
+         - Domain, secure channel to the domain (nltest), AD site,
+           IPv4 addresses and subnet IDs, own DNS record.
+         - WinHTTP proxy (the client uses it): servers that are not in the
+           bypass list are marked in section 5.
          - Boundary group cache of the client (WMI BoundaryGroupCache):
            if the client is in a boundary group, the MP gives it IDs here.
          - Boundaries that the site published in Active Directory
            (mSSMSRoamingBoundaries, IP ranges): does this PC match one?
          - AD site that LocationServices.log reports, compared to the real one.
 
-      4. Servers
+      5. Servers
          Servers are collected from these sources ("updated server lists"):
            - Script parameters.
            - WMI: current MP, MP candidates, proxy MPs, lookup MPs.
-           - Registry: CCMSetup LastValidMP, WSUS policy (SUP).
+           - Registry: CCMSetup LastValidMP, WSUS policy (SUP), fallback
+             status point (FSP).
            - Active Directory: published MPs (System Management container).
            - Client logs: all MP/DP/SUP/CMG URLs (LocationServices, CAS,
              ContentTransferManager, DataTransferService, CcmMessaging, ...).
            - ccmsetup.log: install source (often the site server).
            - The MP list of each reachable MP (/SMS_MP/.sms_aut?mplist).
              New MPs from this list are also tested.
-         For each server: DNS, ping, TCP ports and an HTTP test for the role.
+         For each server: DNS, ping, TCP ports (with connect time) and an
+         HTTP test for the role (MP: MP list and MP certificate).
 
-      5. Connection history
+      6. Connection history
          - Last hardware/software inventory, heartbeat (DDR), file collection
            report dates. These prove a successful upload to an MP.
          - Last machine policy request.
          - Registration status (ClientIDManagerStartup.log).
          - Recent errors in CcmMessaging.log.
+         - MP rotations in LocationServices.log.
+         - Error codes in the error lines of all client logs (last -LogDays
+           days), with the meaning of known codes (WinHTTP, certificate,
+           BITS HTTP status, Win32).
          - For each server in the logs: first seen, last seen, last error.
 
-      6. Summary and exit code.
+      7. Summary and exit code.
 
     Run the script as administrator. Without admin rights, some WMI classes
     and logs cannot be read.
@@ -82,6 +100,9 @@
 
 .PARAMETER MaxHeartbeatAgeDays
     Last heartbeat (DDR) older than this gives WARN. Default: 7.
+
+.PARAMETER LogDays
+    Number of days for the error code scan and MP rotation count. Default: 7.
 
 .PARAMETER LogPath
     Folder of the client logs. Default: from the registry, or %WINDIR%\CCM\Logs.
@@ -133,6 +154,7 @@ param(
     [int]$WarnTimeSkewSeconds = 60,
     [int]$MaxTimeSkewSeconds = 300,
     [int]$MaxHeartbeatAgeDays = 7,
+    [ValidateRange(1, 365)][int]$LogDays = 7,
     [string]$LogPath,
     [switch]$SkipActiveDirectory,
     [switch]$SkipLogs,
@@ -155,6 +177,7 @@ $RolePorts = @{
     InstallSource = @(445)              # SMB share of the client install files
     CMG           = @(443)              # Cloud management gateway
     CloudDP       = @(443)              # Content in Azure storage
+    FSP           = @(80, 443)          # Fallback status point
 }
 
 # Client logs that contain server URLs.
@@ -167,6 +190,30 @@ $InventoryActions = [ordered]@{
     '{00000000-0000-0000-0000-000000000001}' = 'Hardware inventory'
     '{00000000-0000-0000-0000-000000000002}' = 'Software inventory'
     '{00000000-0000-0000-0000-000000000010}' = 'File collection'
+}
+
+# Meaning of error codes that are frequent in client logs.
+# Codes not in this table: 0x8019xxxx = BITS HTTP status, 0x8007xxxx = Win32 error.
+$KnownErrors = @{
+    '0x80072EE2' = 'WinHTTP timeout: the server did not answer in time (network, firewall, server load).'
+    '0x80072EE7' = 'WinHTTP: the server name cannot be resolved (DNS).'
+    '0x80072EFD' = 'WinHTTP: cannot connect to the server (server down, port closed, firewall).'
+    '0x80072EFE' = 'WinHTTP: the connection ended abnormally (proxy, firewall, TLS inspection).'
+    '0x80072F8F' = 'WinHTTP secure failure: TLS/certificate problem (wrong PC time, CRL not reachable, untrusted certificate).'
+    '0x80072F0D' = 'Certificate is not trusted (root CA missing on the PC).'
+    '0x80072F06' = 'Certificate name does not match the server name.'
+    '0x80072F05' = 'Certificate date is not valid (expired, or the PC time is wrong).'
+    '0x80072F19' = 'Certificate revocation check failed (CRL/OCSP not reachable).'
+    '0x80092013' = 'Revocation server is offline (CRL not reachable).'
+    '0x80092012' = 'Revocation check was not possible.'
+    '0x80090016' = 'Keyset does not exist (problem with a certificate private key or the machine keys).'
+    '0x80070005' = 'Access denied.'
+    '0x8007052E' = 'Logon failure: wrong user name or password (for example the network access account).'
+    '0x800706BA' = 'RPC server is unavailable.'
+    '0x80070035' = 'Network path not found (SMB).'
+    '0x80070002' = 'File not found.'
+    '0x80004005' = 'Unspecified error (look at the log line).'
+    '0x87D00607' = 'Content not found (no DP with the content for the boundary group of the client).'
 }
 
 # One entry of a ConfigMgr client log:
@@ -269,6 +316,80 @@ function Get-RegValue {
     param([string]$Path, [string]$Name)
     try { return (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name }
     catch { return $null }
+}
+
+function Invoke-Native {
+    <#
+    .SYNOPSIS
+        Runs a Windows program from System32 and returns Found, ExitCode and
+        Output (text). Errors on stderr do not stop the script.
+    #>
+    param([string]$FilePath, [string[]]$Arguments)
+    $exe = Join-Path $env:windir "System32\$FilePath"
+    if (-not (Test-Path -LiteralPath $exe)) { return [pscustomobject]@{ Found = $false; ExitCode = $null; Output = '' } }
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $exe @Arguments 2>&1 | ForEach-Object { "$_" }
+        $code = $LASTEXITCODE
+    }
+    catch {
+        $out = @($_.Exception.Message)
+        $code = -1
+    }
+    finally { $ErrorActionPreference = $old }
+    return [pscustomobject]@{ Found = $true; ExitCode = $code; Output = (@($out) -join "`n") }
+}
+
+function Get-WinHttpProxy {
+    <#
+    .SYNOPSIS
+        Reads the WinHTTP proxy ("netsh winhttp show proxy") from the registry.
+        Binary layout: version, counter, flags, proxy length, proxy (ASCII),
+        bypass length, bypass list (ASCII). Returns Proxy and Bypass ('' = none).
+    #>
+    $r = [pscustomobject]@{ Proxy = ''; Bypass = '' }
+    try {
+        $bytes = [byte[]](Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections' 'WinHttpSettings')
+        if (-not $bytes -or $bytes.Length -lt 16) { return $r }
+        $proxyLen = [BitConverter]::ToInt32($bytes, 12)
+        if ($proxyLen -gt 0 -and (16 + $proxyLen) -le $bytes.Length) {
+            $r.Proxy = [Text.Encoding]::ASCII.GetString($bytes, 16, $proxyLen)
+        }
+        $pos = 16 + [math]::Max(0, $proxyLen)
+        if (($pos + 4) -le $bytes.Length) {
+            $bypassLen = [BitConverter]::ToInt32($bytes, $pos)
+            if ($bypassLen -gt 0 -and ($pos + 4 + $bypassLen) -le $bytes.Length) {
+                $r.Bypass = [Text.Encoding]::ASCII.GetString($bytes, $pos + 4, $bypassLen)
+            }
+        }
+    }
+    catch { }
+    return $r
+}
+
+function Test-ProxyBypass {
+    # True if the host is in the proxy bypass list ("<local>" = names without a dot).
+    param([string]$HostName, [string]$Bypass)
+    foreach ($entry in ($Bypass -split '[;,\s]+' | Where-Object { $_ })) {
+        if ($entry -eq '<local>' -and $HostName -notlike '*.*') { return $true }
+        if ($HostName -like $entry) { return $true }
+    }
+    return $false
+}
+
+function Get-ErrorMeaning {
+    # Returns a short meaning of an error code (0x8XXXXXXX), or ''.
+    param([string]$Code)
+    if ($KnownErrors.ContainsKey($Code)) { return $KnownErrors[$Code] }
+    if ($Code -match '^0x8019[0-9A-F]{4}$') {
+        return ('BITS download: HTTP status {0}.' -f [Convert]::ToInt32($Code.Substring(6), 16))
+    }
+    if ($Code -match '^0x8007[0-9A-F]{4}$') {
+        try { return (New-Object System.ComponentModel.Win32Exception -ArgumentList ([Convert]::ToInt32($Code.Substring(6), 16))).Message }
+        catch { }
+    }
+    return ''
 }
 
 function ConvertTo-HostName {
@@ -422,18 +543,19 @@ function Get-LastLogMatch {
 }
 
 function Test-TcpPort {
-    # True if a TCP connection to the port works within the timeout.
+    # Returns the TCP connect time in ms, or -1 if the port does not answer in time.
     param([string]$HostName, [int]$Port, [int]$Timeout)
     $client = New-Object System.Net.Sockets.TcpClient
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $iar = $client.BeginConnect($HostName, $Port, $null, $null)
         if ($iar.AsyncWaitHandle.WaitOne($Timeout, $false) -and $client.Connected) {
             $client.EndConnect($iar)
-            return $true
+            return [int]$sw.ElapsedMilliseconds
         }
-        return $false
+        return -1
     }
-    catch { return $false }
+    catch { return -1 }
     finally { $client.Close() }
 }
 
@@ -711,8 +833,105 @@ if (Test-Path -LiteralPath $evalFile) {
 }
 #endregion
 
-#region ===================================================== 2. Time
-Write-Section '2. Time'
+#region ===================================================== 2. Client and Windows health
+Write-Section '2. Client and Windows health'
+
+# Services. 'Running' = must run now. 'NotDisabled' = can start on demand.
+$serviceRules = [ordered]@{
+    Winmgmt  = 'Running'       # WMI: the client stores all its data in WMI
+    CryptSvc = 'Running'       # certificates and signatures
+    BITS     = 'NotDisabled'   # downloads of content and policy
+    wuauserv = 'NotDisabled'   # software updates
+}
+$allServices = @(Get-CimSafe 'root\cimv2' 'Win32_Service')
+foreach ($name in $serviceRules.Keys) {
+    $s = $allServices | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if (-not $s) { Add-Result 'Health' "Service $name" 'WARN' 'Not found.'; continue }
+    $text = "$($s.DisplayName): state $($s.State), start mode $($s.StartMode)."
+    if ($s.StartMode -eq 'Disabled') { Add-Result 'Health' "Service $name" 'FAIL' "$text It is disabled." }
+    elseif ($serviceRules[$name] -eq 'Running' -and $s.State -ne 'Running') { Add-Result 'Health' "Service $name" 'FAIL' "$text It must run." }
+    else { Add-Result 'Health' "Service $name" 'PASS' $text }
+}
+
+if ($clientInstalled) {
+    # Provisioning mode stays on when an OSD task sequence fails.
+    $prov = [string](Get-RegValue 'HKLM:\SOFTWARE\Microsoft\CCM\CcmExec' 'ProvisioningMode')
+    if ($prov -eq 'true') {
+        Add-Result 'Health' 'Provisioning mode' 'FAIL' ('On. The client does not request policy. This is normal only during OSD. ' +
+            'To end it: Invoke-CimMethod -Namespace root\ccm -ClassName SMS_Client -MethodName SetClientProvisioningMode -Arguments @{ bEnable = $false }')
+    }
+    else { Add-Result 'Health' 'Provisioning mode' 'PASS' 'Off.' }
+
+    $excludes = [string](Get-RegValue 'HKLM:\SOFTWARE\Microsoft\CCM\CcmExec' 'SystemTaskExcludes')
+    if ($excludes) { Add-Result 'Health' 'SystemTaskExcludes' 'WARN' "$excludes (set during OSD; these client tasks do not run)." }
+}
+
+# WMI repository (needs administrator rights).
+if ($isAdmin) {
+    $wmi = Invoke-Native 'wbem\winmgmt.exe' @('/verifyrepository')
+    if ($wmi.Found) {
+        if ($wmi.ExitCode -eq 0) { Add-Result 'Health' 'WMI repository' 'PASS' $wmi.Output.Trim() }
+        else { Add-Result 'Health' 'WMI repository' 'FAIL' "$($wmi.Output.Trim()) (exit code $($wmi.ExitCode))." }
+    }
+}
+
+# Pending reboot.
+$rebootReasons = New-Object System.Collections.Generic.List[string]
+if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $rebootReasons.Add('Windows servicing (CBS)') }
+if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $rebootReasons.Add('Windows Update') }
+if (Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' 'PendingFileRenameOperations') { $rebootReasons.Add('pending file rename') }
+if ($clientInstalled) {
+    try {
+        $rb = Invoke-CimMethod -Namespace 'root\ccm\ClientSDK' -ClassName 'CCM_ClientUtilities' -MethodName 'DetermineIfRebootPending' -ErrorAction Stop
+        if ($rb.RebootPending -or $rb.IsHardRebootPending) { $rebootReasons.Add('ConfigMgr client') }
+    }
+    catch { }
+}
+if ($rebootReasons.Count -gt 0) {
+    Add-Result 'Health' 'Pending reboot' 'WARN' "Yes: $($rebootReasons -join ', '). Some installations wait for the reboot."
+}
+else { Add-Result 'Health' 'Pending reboot' 'PASS' 'No.' }
+
+# Disk space and client cache.
+$drives = New-Object System.Collections.Generic.List[string]
+$drives.Add($env:SystemDrive)
+if ($clientInstalled) {
+    $cacheCfg = Get-CimSafe 'root\ccm\SoftMgmtAgent' 'CacheConfig' | Select-Object -First 1
+    if ($cacheCfg) {
+        $usedKb = (@(Get-CimSafe 'root\ccm\SoftMgmtAgent' 'CacheInfoEx') | Measure-Object -Property ContentSize -Sum).Sum
+        if (-not $usedKb) { $usedKb = 0 }
+        Add-Result 'Health' 'Client cache' 'INFO' ('{0}, size {1} MB, used {2:N0} MB.' -f $cacheCfg.Location, $cacheCfg.Size, ($usedKb / 1024))
+        $loc = [string]$cacheCfg.Location
+        if ($loc.Length -ge 2 -and $loc[1] -eq ':' -and -not $drives.Contains($loc.Substring(0, 2).ToUpper())) { $drives.Add($loc.Substring(0, 2).ToUpper()) }
+    }
+}
+foreach ($d in $drives) {
+    $disk = Get-CimSafe 'root\cimv2' 'Win32_LogicalDisk' "DeviceID = '$d'" | Select-Object -First 1
+    if (-not $disk -or -not $disk.Size) { continue }
+    $freeGb = $disk.FreeSpace / 1GB
+    $text = '{0:N1} GB free of {1:N0} GB.' -f $freeGb, ($disk.Size / 1GB)
+    if ($freeGb -lt 2) { Add-Result 'Health' "Disk $d" 'FAIL' "$text Downloads and updates fail." }
+    elseif ($freeGb -lt 10) { Add-Result 'Health' "Disk $d" 'WARN' $text }
+    else { Add-Result 'Health' "Disk $d" 'PASS' $text }
+}
+
+# Result of the last ccmsetup run.
+if (-not $SkipLogs) {
+    $exitLine = Get-LastLogMatch -LogName 'ccmsetup' -Pattern '(?i)CcmSetup is exiting with return code \d+'
+    if ($exitLine -and $exitLine.Message -match '(?i)return code (?<c>\d+)') {
+        $rc = [int]$Matches['c']
+        $when = Format-Date $exitLine.Time
+        switch ($rc) {
+            0 { Add-Result 'Health' 'Last ccmsetup run' 'PASS' "$when, return code 0 (success)." }
+            7 { Add-Result 'Health' 'Last ccmsetup run' 'WARN' "$when, return code 7 (reboot required)." }
+            default { Add-Result 'Health' 'Last ccmsetup run' 'FAIL' "$when, return code $rc. Look in ccmsetup.log." }
+        }
+    }
+}
+#endregion
+
+#region ===================================================== 3. Time
+Write-Section '3. Time'
 
 $tz = [TimeZoneInfo]::Local
 Add-Result 'Time' 'Local time' 'INFO' ('{0} ({1}), UTC {2}' -f (Format-Date (Get-Date)), $tz.Id, (Format-Date ([datetime]::UtcNow)))
@@ -723,14 +942,14 @@ elseif ($w32) { Add-Result 'Time' 'W32Time service' 'WARN' "Status is $($w32.Sta
 else { Add-Result 'Time' 'W32Time service' 'WARN' 'Not found.' }
 
 try {
-    $source = ((& w32tm.exe /query /source 2>$null) | Out-String).Trim()
+    $source = (Invoke-Native 'w32tm.exe' @('/query', '/source')).Output.Trim()
     if ($source) {
         if ($source -match '(?i)Local CMOS Clock|Free-running System Clock') {
             Add-Result 'Time' 'Time source' 'WARN' "$source (no synchronization with a time server)."
         }
         else { Add-Result 'Time' 'Time source' 'INFO' $source }
     }
-    $status = (& w32tm.exe /query /status 2>$null) | Where-Object { $_ -match '(?i)Last Successful Sync Time|Stratum' }
+    $status = (Invoke-Native 'w32tm.exe' @('/query', '/status')).Output -split "`n" | Where-Object { $_ -match '(?i)Last Successful Sync Time|Stratum' }
     foreach ($line in $status) { Write-Info $line.Trim() }
 }
 catch { }
@@ -739,7 +958,7 @@ $domainController = ''
 try { $domainController = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain().FindDomainController().Name } catch { }
 if ($domainController) {
     try {
-        $out = (& w32tm.exe /stripchart /computer:$domainController /samples:1 /dataonly 2>&1) | Out-String
+        $out = (Invoke-Native 'w32tm.exe' @('/stripchart', "/computer:$domainController", '/samples:1', '/dataonly')).Output
         $m = [regex]::Matches($out, '([+-]\d+[.,]\d+)s')
         if ($m.Count -gt 0) {
             $skew = [double]::Parse($m[$m.Count - 1].Groups[1].Value.Replace(',', '.'), $Invariant)
@@ -753,15 +972,34 @@ if ($domainController) {
 else {
     Add-Result 'Time' 'Time vs domain controller' 'INFO' 'No domain controller found (not domain joined, or no connection).'
 }
-Write-Info 'The time difference to each MP is checked in section 4.'
+Write-Info 'The time difference to each MP is checked in section 5.'
 #endregion
 
-#region ===================================================== 3. Network and boundaries
-Write-Section '3. Network and boundaries'
+#region ===================================================== 4. Network and boundaries
+Write-Section '4. Network and boundaries'
 
 $cs = Get-CimSafe -Namespace 'root\cimv2' -ClassName 'Win32_ComputerSystem' | Select-Object -First 1
 if ($cs -and $cs.PartOfDomain) { Add-Result 'Network' 'Domain' 'PASS' ([string]$cs.Domain) }
 elseif ($cs) { Add-Result 'Network' 'Domain' 'WARN' "Not domain joined (workgroup $($cs.Domain)). AD-based discovery does not work." }
+
+# Secure channel: if it is broken, Windows authentication to MP/DP fails.
+if ($cs -and $cs.PartOfDomain) {
+    if ($isAdmin) {
+        $sc = Invoke-Native 'nltest.exe' @("/sc_query:$($cs.Domain)")
+        if ($sc.Found) {
+            if ($sc.ExitCode -eq 0) {
+                $trustedDc = ''
+                if ($sc.Output -match '(?im)^\s*Trusted DC Name\s+(?<dc>\S+)') { $trustedDc = " DC: $($Matches['dc'])" }
+                Add-Result 'Network' 'Secure channel' 'PASS' "The trust with the domain works.$trustedDc"
+            }
+            else {
+                $first = ($sc.Output -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' '
+                Add-Result 'Network' 'Secure channel' 'FAIL' "Test failed: $first. Windows authentication to MP/DP can fail (repair the computer account)."
+            }
+        }
+    }
+    else { Add-Result 'Network' 'Secure channel' 'INFO' 'Not tested (needs administrator rights).' }
+}
 
 # AD site of this computer.
 $adSite = [string](Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' 'DynamicSiteName')
@@ -814,6 +1052,27 @@ if ($ipInfo.Count -gt 0) {
 }
 else { Add-Result 'Network' 'IPv4 addresses' 'FAIL' 'No valid IPv4 address.' }
 $script:Facts.IPv4 = @($ipInfo | Select-Object Adapter, IP, SubnetId, Prefix, Gateway, Dns)
+
+# Own DNS record. MPs use it for client notification fallback, client push and remote tools.
+if ($cs -and $cs.PartOfDomain -and (Get-Command -Name Resolve-DnsName -ErrorAction SilentlyContinue)) {
+    $fqdn = "$env:COMPUTERNAME.$($cs.Domain)"
+    try {
+        $dnsIps = @(Resolve-DnsName -Name $fqdn -Type A -DnsOnly -ErrorAction Stop | Where-Object { $_.Type -eq 'A' } | ForEach-Object { $_.IPAddress })
+        $localIps = @($ipInfo | ForEach-Object { $_.IP })
+        $common = @($dnsIps | Where-Object { $localIps -contains $_ })
+        if ($common.Count -gt 0) { Add-Result 'Network' 'Own DNS record' 'PASS' "$fqdn = $($dnsIps -join ', ')" }
+        else { Add-Result 'Network' 'Own DNS record' 'WARN' "$fqdn = $($dnsIps -join ', ') in DNS, but this PC has $($localIps -join ', '). The DNS record is old." }
+    }
+    catch { Add-Result 'Network' 'Own DNS record' 'WARN' "$fqdn is not in DNS ($($_.Exception.Message))." }
+}
+
+# WinHTTP proxy. The client uses it; a proxy in front of internal servers is a frequent problem.
+$winHttp = Get-WinHttpProxy
+if ($winHttp.Proxy) {
+    Add-Result 'Network' 'WinHTTP proxy' 'INFO' "Proxy $($winHttp.Proxy), bypass '$($winHttp.Bypass)'. Servers that are not in the bypass list are marked in section 5."
+}
+else { Add-Result 'Network' 'WinHTTP proxy' 'INFO' 'Direct access (no WinHTTP proxy).' }
+$script:Facts.WinHttpProxy = $winHttp
 
 # Boundary group cache: the MP sends the IDs of the boundary groups of the client.
 if ($clientInstalled) {
@@ -875,8 +1134,8 @@ if (-not $SkipActiveDirectory -and $cs -and $cs.PartOfDomain) {
 }
 #endregion
 
-#region ===================================================== 4. Servers
-Write-Section '4. Servers'
+#region ===================================================== 5. Servers
+Write-Section '5. Servers'
 
 # --- Parameters
 foreach ($s in $ManagementPoint) { Add-Server $s 'MP' 'Parameter' }
@@ -913,6 +1172,9 @@ if ($wuServer) {
     if ($supHost) { $script:SupUrls[$supHost] = $wuServer.TrimEnd('/') }
     if ($useWu -ne 1) { Write-Info "WUServer is set to $wuServer, but UseWUServer is not 1." }
 }
+
+$fsp = [string](Get-RegValue 'HKLM:\SOFTWARE\Microsoft\CCM\FSP' 'HostName')
+if ($fsp) { Add-Server $fsp 'FSP' 'Registry: CCM\FSP HostName' }
 
 # --- Active Directory: published MPs
 if (-not $SkipActiveDirectory -and $cs -and $cs.PartOfDomain) {
@@ -988,9 +1250,20 @@ function Test-Server {
         foreach ($p in @($list)) { if ($p -and -not $ports.Contains([int]$p)) { $ports.Add([int]$p) } }
     }
     $open = @{}
-    foreach ($p in $ports) { $open[$p] = Test-TcpPort -HostName $h -Port $p -Timeout $TimeoutMs }
-    $portText = ($ports | ForEach-Object { '{0}={1}' -f $_, $(if ($open[$_]) { 'open' } else { 'closed' }) }) -join ', '
+    $connectMs = @{}
+    foreach ($p in $ports) {
+        $connectMs[$p] = Test-TcpPort -HostName $h -Port $p -Timeout $TimeoutMs
+        $open[$p] = ($connectMs[$p] -ge 0)
+    }
+    $portText = ($ports | ForEach-Object {
+            if ($open[$_]) { '{0} open ({1} ms)' -f $_, $connectMs[$_] } else { '{0} closed' -f $_ }
+        }) -join ', '
     Write-Info "TCP: $portText"
+
+    # WinHTTP proxy bypass.
+    if ($winHttp.Proxy -and -not (Test-ProxyBypass -HostName $h -Bypass $winHttp.Bypass)) {
+        Add-Result $cat 'WinHTTP proxy' 'WARN' "Not in the bypass list: client traffic to this server can go through the proxy $($winHttp.Proxy)."
+    }
 
     $summary = New-Object System.Collections.Generic.List[string]
     foreach ($r in $roles) {
@@ -1020,10 +1293,15 @@ function Test-Server {
                                     $n = [string]$m.FQDN
                                     if (-not $n) { $n = [string]$m.Name }
                                     Write-Info "MP list entry: $n (version $($m.Version))"
+                                    $caps = @($m.SelectNodes('Capabilities/Property') | ForEach-Object { '{0}={1}' -f $_.GetAttribute('Name'), $_.GetAttribute('Value') })
+                                    if ($caps.Count -gt 0) { Write-Info "    capabilities: $($caps -join ', ')" }
                                     Add-Server $n 'MP' "MP list from $h"
                                 }
                             }
                             catch { Write-Info "Cannot read the MP list XML: $($_.Exception.Message)" }
+                            $cert = Invoke-HttpProbe -Url "${scheme}://$h/SMS_MP/.sms_aut?mpcert" -Timeout $TimeoutMs
+                            if ($cert.StatusCode -eq 200 -and $cert.Body) { Add-Result $cat 'MP certificate (.sms_aut?mpcert)' 'PASS' 'The MP gives its certificate.' }
+                            else { Add-Result $cat 'MP certificate (.sms_aut?mpcert)' 'WARN' "Not returned (HTTP $($cert.StatusCode)) $($cert.Error)" }
                             $mpOk = $true
                             break
                         }
@@ -1082,6 +1360,10 @@ function Test-Server {
                 Add-Result $cat 'Site server ports' 'INFO' ("RPC 135: $($open[135]), SMB 445: $($open[445]). " +
                     'Clients do not connect to the site server directly; these ports are for client push.')
             }
+            'FSP' {
+                if ($open[80] -or $open[443]) { Add-Result $cat 'Fallback status point' 'PASS' "HTTP 80: $($open[80]), HTTPS 443: $($open[443])" }
+                else { Add-Result $cat 'Fallback status point' 'WARN' 'TCP 80 and 443 closed. State messages about client problems do not arrive.' }
+            }
             'InstallSource' {
                 Add-Result $cat 'Install source (SMB 445)' 'INFO' "SMB 445: $($open[445]) (server of the client install files)."
             }
@@ -1110,8 +1392,8 @@ while ($true) {
 }
 #endregion
 
-#region ===================================================== 5. Connection history
-Write-Section '5. Connection history'
+#region ===================================================== 6. Connection history
+Write-Section '6. Connection history'
 
 $everConnected = $false
 if ($clientInstalled) {
@@ -1158,9 +1440,59 @@ if (-not $SkipLogs) {
         Add-Result 'History' 'CcmMessaging errors (24 h)' 'PASS' 'No errors.'
     }
 
-    $installed = $script:LogEvents['ccmsetup'] | Where-Object { $_.Message -match '(?i)CcmSetup is exiting with return code 0|Installation succeeded' } |
-        Select-Object -Last 1
-    if ($installed) { Add-Result 'History' 'Client installation' 'INFO' "Last success in ccmsetup.log: $(Format-Date $installed.Time)." }
+    $since = (Get-Date).AddDays(-$LogDays)
+
+    # MP rotations: the client changes its MP when the MP does not answer.
+    $rotations = @($script:LogEvents['LocationServices'] | Where-Object { $_.Time -and $_.Time -ge $since -and $_.Message -match '(?i)rotat' })
+    if ($rotations.Count -gt 3) {
+        Add-Result 'History' "MP rotations ($LogDays d)" 'WARN' "$($rotations.Count) times. Last: $(Format-Date $rotations[-1].Time) $($rotations[-1].Message.Trim())"
+    }
+    elseif ($rotations.Count -gt 0) {
+        Add-Result 'History' "MP rotations ($LogDays d)" 'INFO' "$($rotations.Count) time(s). Last: $(Format-Date $rotations[-1].Time)."
+    }
+
+    # Error codes in the error lines of all logs.
+    $codes = @{}
+    foreach ($name in @($script:LogEvents.Keys)) {
+        foreach ($e in $script:LogEvents[$name]) {
+            if ($e.Type -ne 3 -or -not $e.Time -or $e.Time -lt $since) { continue }
+            foreach ($cm in [regex]::Matches($e.Message, '(?i)\b0x8[0-9a-f]{7}\b')) {
+                $code = '0x' + $cm.Value.Substring(2).ToUpperInvariant()
+                if (-not $codes.ContainsKey($code)) {
+                    $codes[$code] = [pscustomobject]@{
+                        Code     = $code
+                        Count    = 0
+                        LastSeen = $e.Time
+                        Meaning  = Get-ErrorMeaning -Code $code
+                        Logs     = New-Object System.Collections.Generic.List[string]
+                        Sample   = ''
+                    }
+                }
+                $x = $codes[$code]
+                $x.Count++
+                if ($e.Time -ge $x.LastSeen -or -not $x.Sample) {
+                    $x.LastSeen = $e.Time
+                    $sample = ($e.Message -replace '\s+', ' ').Trim()
+                    if ($sample.Length -gt 120) { $sample = $sample.Substring(0, 117) + '...' }
+                    $x.Sample = $sample
+                }
+                if (-not $x.Logs.Contains("$name.log")) { $x.Logs.Add("$name.log") }
+            }
+        }
+    }
+    if ($codes.Count -eq 0) {
+        Add-Result 'History' "Error codes in logs ($LogDays d)" 'PASS' 'No error codes in error lines.'
+    }
+    else {
+        Add-Result 'History' "Error codes in logs ($LogDays d)" 'INFO' "$($codes.Count) different code(s). See the table."
+        # Network and certificate errors are the important ones for the connection.
+        foreach ($x in ($codes.Values | Where-Object { $_.Code -match '^0x8007(2E|2F)|^0x8009|^0x8019' } | Sort-Object Count -Descending)) {
+            Add-Result 'History' "Connection error $($x.Code)" 'WARN' ("{0} time(s), last {1} in {2}. {3}" -f $x.Count, (Format-Date $x.LastSeen), ($x.Logs -join ', '), $x.Meaning)
+        }
+        Write-Table ($codes.Values | Sort-Object Count -Descending | Select-Object -First 15 Code, Count,
+            @{ n = 'Last seen'; e = { Format-Date $_.LastSeen } }, Meaning, @{ n = 'Logs'; e = { $_.Logs -join ', ' } }, Sample)
+        $script:Facts.ErrorCodes = @($codes.Values | Select-Object Code, Count, @{ n = 'LastSeen'; e = { Format-Date $_.LastSeen } }, Meaning, @{ n = 'Logs'; e = { @($_.Logs) } }, Sample)
+    }
 
     if ($script:History.Count -gt 0) {
         $everConnected = $true
@@ -1188,8 +1520,8 @@ if (-not $everConnected) {
 }
 #endregion
 
-#region ===================================================== 6. Summary
-Write-Section '6. Summary'
+#region ===================================================== 7. Summary
+Write-Section '7. Summary'
 
 if ($script:Servers.Count -gt 0) {
     Write-Table ($script:Servers.Values | Select-Object Name, @{ n = 'Roles'; e = { $_.Roles -join ', ' } }, Result)
