@@ -131,10 +131,16 @@ function Set-SecureFolderAcl {
         Inheritance from the parent folder is removed. Files in the folder
         inherit these rules.
         SIDs are used, so this works with all Windows languages.
+        The current ACL is the start point, so the owner does not change.
     #>
     param([string]$Path)
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl = Get-Acl -LiteralPath $Path
+    # Stop inheritance and remove the inherited rules.
     $acl.SetAccessRuleProtection($true, $false)
+    # Remove all explicit rules (for example CREATOR OWNER).
+    foreach ($old in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+        [void]$acl.RemoveAccessRuleSpecific($old)
+    }
     $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
     $propagate = [System.Security.AccessControl.PropagationFlags]::None
     $rules = @(
@@ -220,7 +226,11 @@ if ($ResetConfig -and (Test-Path -LiteralPath $configPath)) {
     Remove-Item -LiteralPath $configPath -Force
 }
 # The worker writes all keys: defaults plus the values already in the file.
+$global:LASTEXITCODE = 0
 & $worker -InitConfig -ConfigPath $configPath | Out-Null
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $configPath)) {
+    throw "Cannot write the config file '$configPath'. If the file is broken, run the installer again with -ResetConfig."
+}
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 
 # Log and state go into the install folder.

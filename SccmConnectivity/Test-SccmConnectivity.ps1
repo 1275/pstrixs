@@ -352,6 +352,9 @@ function Get-WinHttpProxy {
     try {
         $bytes = [byte[]](Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections' 'WinHttpSettings')
         if (-not $bytes -or $bytes.Length -lt 16) { return $r }
+        # Flags: 0x1 = direct, 0x2 = proxy. Without 0x2 the proxy text is not used.
+        $flags = [BitConverter]::ToInt32($bytes, 8)
+        if (($flags -band 2) -eq 0) { return $r }
         $proxyLen = [BitConverter]::ToInt32($bytes, 12)
         if ($proxyLen -gt 0 -and (16 + $proxyLen) -le $bytes.Length) {
             $r.Proxy = [Text.Encoding]::ASCII.GetString($bytes, 16, $proxyLen)
@@ -870,7 +873,7 @@ if ($clientInstalled) {
 if ($isAdmin) {
     $wmi = Invoke-Native 'wbem\winmgmt.exe' @('/verifyrepository')
     if ($wmi.Found) {
-        if ($wmi.ExitCode -eq 0) { Add-Result 'Health' 'WMI repository' 'PASS' $wmi.Output.Trim() }
+        if ($wmi.ExitCode -eq 0 -and $wmi.Output -notmatch '(?i)inconsistent') { Add-Result 'Health' 'WMI repository' 'PASS' $wmi.Output.Trim() }
         else { Add-Result 'Health' 'WMI repository' 'FAIL' "$($wmi.Output.Trim()) (exit code $($wmi.ExitCode))." }
     }
 }
@@ -1325,20 +1328,30 @@ function Test-Server {
                 else { Add-Result $cat 'DP web ports' 'FAIL' 'TCP 80 and 443 are closed or filtered.'; $summary.Add('DP ports closed') }
                 Write-Info "SMB 445 (only for SMB content access): $($open[445])"
                 if (-not $SkipHttp -and ($open[80] -or $open[443])) {
-                    $scheme = if ($open[443]) { 'https' } else { 'http' }
-                    $probe = Invoke-HttpProbe -Url "${scheme}://$h/SMS_DP_SMSPKG`$/" -Timeout $TimeoutMs
-                    if ($probe.StatusCode -in @(200, 401, 403)) {
-                        Add-Result $cat 'DP content folder (SMS_DP_SMSPKG$)' 'PASS' "$($scheme.ToUpper()) $($probe.StatusCode): IIS and the DP folder answer."
+                    $dpSchemes = @()
+                    if ($open[443]) { $dpSchemes += 'https' }
+                    if ($open[80]) { $dpSchemes += 'http' }
+                    $dpOk = $false
+                    $dpAnswers = @()
+                    foreach ($scheme in $dpSchemes) {
+                        $probe = Invoke-HttpProbe -Url "${scheme}://$h/SMS_DP_SMSPKG`$/" -Timeout $TimeoutMs
+                        if ($probe.StatusCode -in @(200, 401, 403)) {
+                            Add-Result $cat 'DP content folder (SMS_DP_SMSPKG$)' 'PASS' "$($scheme.ToUpper()) $($probe.StatusCode): IIS and the DP folder answer."
+                            $dpOk = $true
+                            break
+                        }
+                        if ($probe.StatusCode -eq 404) { $dpAnswers += "$($scheme.ToUpper()): HTTP 404 (IIS answers, but the DP virtual directory is missing)" }
+                        elseif ($probe.StatusCode) { $dpAnswers += "$($scheme.ToUpper()): HTTP $($probe.StatusCode)" }
+                        else { $dpAnswers += "$($scheme.ToUpper()): no answer ($($probe.Error))" }
                     }
-                    elseif ($probe.StatusCode -eq 404) {
-                        Add-Result $cat 'DP content folder (SMS_DP_SMSPKG$)' 'WARN' 'HTTP 404: IIS answers, but the DP virtual directory is missing.'
-                    }
-                    elseif ($probe.StatusCode) {
-                        Add-Result $cat 'DP content folder (SMS_DP_SMSPKG$)' 'WARN' "HTTP $($probe.StatusCode)."
-                    }
-                    else {
-                        Add-Result $cat 'DP content folder (SMS_DP_SMSPKG$)' 'FAIL' "No answer: $($probe.Error)"
-                        $summary.Add('DP does not answer')
+                    if (-not $dpOk) {
+                        if ($dpAnswers -match 'HTTP \d') {
+                            Add-Result $cat 'DP content folder (SMS_DP_SMSPKG$)' 'WARN' ($dpAnswers -join '; ')
+                        }
+                        else {
+                            Add-Result $cat 'DP content folder (SMS_DP_SMSPKG$)' 'FAIL' ($dpAnswers -join '; ')
+                            $summary.Add('DP does not answer')
+                        }
                     }
                 }
             }
@@ -1495,7 +1508,9 @@ if (-not $SkipLogs) {
     }
 
     if ($script:History.Count -gt 0) {
-        $everConnected = $true
+        if (@($script:History.Values | Where-Object { $_.Roles.Contains('MP') -or $_.Roles.Contains('DP') }).Count -gt 0) {
+            $everConnected = $true
+        }
         $lastMp = $script:History.Values | Where-Object { $_.Roles.Contains('MP') } | Sort-Object LastSeen -Descending | Select-Object -First 1
         if ($lastMp) { Add-Result 'History' 'Last MP activity in logs' 'INFO' "$($lastMp.Server) at $(Format-Date $lastMp.LastSeen) ($(Format-Age $lastMp.LastSeen))." }
         $lastDp = $script:History.Values | Where-Object { $_.Roles.Contains('DP') } | Sort-Object LastSeen -Descending | Select-Object -First 1

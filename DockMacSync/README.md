@@ -95,6 +95,7 @@ Only wired (802.3), physical, present adapters are used. The first rule that
 applies sets the role:
 
 1. Name or description matches `ExcludeAdapterPatterns` → **Ignored**
+   (for example a phone that shares its connection over USB)
 2. Permanent MAC = `LaptopMac` → **Laptop**
 3. Matches `LaptopAdapterName` → **Laptop**
 4. Device is on the USB bus → **Dock**
@@ -120,7 +121,7 @@ JSON has no comments, so the keys are described here.
 | `LaptopMac` | auto | MAC to give to the dock adapter. The installer fills it in. |
 | `LaptopAdapterName` | `""` | Name/description (wildcards) of the built-in adapter. Empty = auto. |
 | `DockAdapterPatterns` | `*USB*`, `*Dock*`, `*Thunderbolt*`, `*ASIX*`, `*DisplayLink*` | Description patterns for dock adapters that are not on the USB bus. |
-| `ExcludeAdapterPatterns` | `*Virtual*`, `*Hyper-V*`, `*VPN*`, ... | Adapters that the script never touches. |
+| `ExcludeAdapterPatterns` | `*Virtual*`, `*Hyper-V*`, `*VPN*`, `*RNDIS*`, `*iPhone*`, `*Thunderbolt*Networking*`, ... | Adapters that the script never touches (virtual adapters, phone tethering, Thunderbolt IP networking). This rule has priority over all other rules. |
 | `DockDevicePatterns` | `[]` | Optional. A PnP device with a matching friendly name must be present (for example `*WD19*`). |
 | `SetMac` | `true` | Set the laptop MAC on the dock adapter. |
 | `SkipIfLaptopAdapterUp` | `true` | Do not set the MAC when the built-in adapter also has a link (prevents a duplicate MAC on the network). |
@@ -163,6 +164,7 @@ Get-ScheduledTaskInfo -TaskName DockMacSync   # LastTaskResult 0 = OK, 1 = error
 | Wrong adapter is "Laptop" | Set `LaptopMac` or `LaptopAdapterName`. |
 | "uses MAC ..., not ..." after restart | The driver does not support a changed MAC. Install a newer driver, or use "MAC Address Pass-Through" in the BIOS/UEFI. |
 | "The built-in adapter also has a link" | Disconnect the built-in Ethernet cable, or set `SkipIfLaptopAdapterUp` to `false` (not recommended). |
+| "Cannot read the config file" | `config.json` is not valid JSON. Fix it, or run the installer again with `-ResetConfig`. |
 | Flaps but still no IP address | The problem is not the adapter: check cable, switch port, DHCP, 802.1X. The cooldown stops repeated flaps. |
 
 ## Uninstall

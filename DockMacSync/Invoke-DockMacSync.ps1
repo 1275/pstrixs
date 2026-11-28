@@ -126,7 +126,11 @@ $DefaultConfig = [ordered]@{
     DockAdapterPatterns          = @('*USB*', '*Dock*', '*Thunderbolt*', '*ASIX*', '*DisplayLink*')
 
     # Adapters that match one of these (name or description) are never touched.
-    ExcludeAdapterPatterns       = @('*Virtual*', '*Hyper-V*', '*VPN*', '*TAP-*', '*Wintun*', '*WireGuard*', '*Bluetooth*', '*Loopback*', '*Npcap*')
+    # This list has priority over all other rules. It contains virtual adapters,
+    # phone tethering (USB, RNDIS) and Thunderbolt IP networking.
+    ExcludeAdapterPatterns       = @('*Virtual*', '*Hyper-V*', '*VPN*', '*TAP-*', '*Wintun*', '*WireGuard*', '*Bluetooth*',
+                                     '*Loopback*', '*Npcap*', '*Remote NDIS*', '*RNDIS*', '*Mobile Device*', '*iPhone*',
+                                     '*Android*', '*Thunderbolt*Networking*')
 
     # Optional. If not empty, a PnP device whose friendly name matches one of
     # these must be present, or the script thinks that no dock is connected.
@@ -192,7 +196,9 @@ $DefaultConfig = [ordered]@{
 }
 
 # Regular expression for driver display values that mean "off".
-$OffValuePattern = '^\s*(Disabled?|Off|Deaktiviert|Aus|D[eé]sactiv[eé]|Desactivado|Disattivato|Uitgeschakeld)\s*$'
+# \u00E9 = the letter e with an acute accent. The script file must stay ASCII:
+# Windows PowerShell 5.1 reads a file without a BOM as ANSI, not as UTF-8.
+$OffValuePattern = '^\s*(Disabled?|Off|Deaktiviert|Aus|D[e\u00E9]sactiv[e\u00E9]|Desactivado|Disattivato|Uitgeschakeld)\s*$'
 
 # NdisPhysicalMedium values of wireless adapters (WLAN, WWAN, native 802.11, Bluetooth).
 $WirelessMediums = @(1, 8, 9, 10)
@@ -330,7 +336,14 @@ function Get-Config {
     foreach ($key in $DefaultConfig.Keys) { $cfg[$key] = $DefaultConfig[$key] }
 
     if (Test-Path -LiteralPath $Path) {
-        $json = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        try {
+            $text = Get-Content -LiteralPath $Path -Raw
+            if (-not $text -or -not $text.Trim()) { throw 'The file is empty.' }
+            $json = $text | ConvertFrom-Json
+        }
+        catch {
+            throw "Cannot read the config file '$Path': $($_.Exception.Message) Fix the file, or run the installer with -ResetConfig."
+        }
         foreach ($prop in $json.PSObject.Properties) {
             if (-not $cfg.Contains($prop.Name)) {
                 Write-Warning "Unknown key '$($prop.Name)' in '$Path'. It is ignored."
@@ -403,19 +416,25 @@ function Add-OriginalSetting {
         Records the original value of a setting before the script changes it.
         Only the first value is kept: a later run does not replace the true
         original with a value that this script set.
+        The adapter is identified by its permanent MAC, or by its PnP device
+        ID when the driver reports no permanent MAC (DeviceKey).
     #>
     param(
-        [string]$PermanentMac,
-        [string]$Description,
+        $Item,
         [ValidateSet('Advanced', 'PowerManagement')][string]$Kind,
         [string]$Keyword,
         [string]$OldValue
     )
-    $exists = @($script:State.Changes | Where-Object { $_.PermanentMac -eq $PermanentMac -and $_.Keyword -eq $Keyword })
+    $exists = @($script:State.Changes | Where-Object {
+            ($_.DeviceKey -eq $Item.DeviceKey -or (-not $_.DeviceKey -and $_.PermanentMac -and $_.PermanentMac -eq $Item.PermanentMac)) -and
+            $_.Keyword -eq $Keyword
+        })
     if ($exists.Count -gt 0) { return }
     [void]$script:State.Changes.Add([pscustomobject]@{
-        PermanentMac = $PermanentMac
-        Description  = $Description
+        DeviceKey    = $Item.DeviceKey
+        PermanentMac = $Item.PermanentMac
+        PnPDeviceID  = $Item.PnPDeviceID
+        Description  = $Item.Description
         Kind         = $Kind
         Keyword      = $Keyword
         OldValue     = $OldValue
@@ -482,6 +501,9 @@ function Get-AdapterInventory {
                 $role = 'LaptopCandidate'; $reason = "Built-in type adapter ($bus bus)"
             }
 
+            $deviceKey = $perm
+            if (-not $deviceKey) { $deviceKey = $pnp }
+
             [pscustomobject]@{
                 Name           = $name
                 Role           = $role
@@ -492,6 +514,8 @@ function Get-AdapterInventory {
                 PermanentMac   = $perm
                 Description    = $desc
                 InterfaceIndex = $a.InterfaceIndex
+                PnPDeviceID    = $pnp
+                DeviceKey      = $deviceKey
             }
         })
 
@@ -576,8 +600,7 @@ function Set-AdapterMac {
         return $false
     }
 
-    Add-OriginalSetting -PermanentMac $Item.PermanentMac -Description $Item.Description `
-        -Kind Advanced -Keyword $MacKeyword -OldValue $old
+    Add-OriginalSetting -Item $Item -Kind Advanced -Keyword $MacKeyword -OldValue $old
 
     if ($prop) {
         try {
@@ -641,7 +664,9 @@ function Disable-PowerSaving {
     $props = @(Get-NetAdapterAdvancedProperty -Name $Item.Name -ErrorAction SilentlyContinue)
     foreach ($p in $props) {
         $byKeyword = $cfg.PowerSavingKeywords -contains $p.RegistryKeyword
-        $byName = [string]$p.DisplayName -match $cfg.PowerSavingDisplayPattern
+        # An empty pattern matches everything, so it is used only when it is set.
+        $byName = $false
+        if ($cfg.PowerSavingDisplayPattern) { $byName = [string]$p.DisplayName -match $cfg.PowerSavingDisplayPattern }
         if (-not ($byKeyword -or $byName)) { continue }
 
         $displayValues = @($p.ValidDisplayValues)
@@ -667,8 +692,7 @@ function Disable-PowerSaving {
 
         if ($PSCmdlet.ShouldProcess("$($Item.Name): $($p.DisplayName)", "Change '$($p.DisplayValue)' to off ($offValue)")) {
             try {
-                Add-OriginalSetting -PermanentMac $Item.PermanentMac -Description $Item.Description `
-                    -Kind Advanced -Keyword $p.RegistryKeyword -OldValue $current
+                Add-OriginalSetting -Item $Item -Kind Advanced -Keyword $p.RegistryKeyword -OldValue $current
                 Set-NetAdapterAdvancedProperty -Name $Item.Name -RegistryKeyword $p.RegistryKeyword -RegistryValue $offValue -NoRestart -ErrorAction Stop
                 Write-Log "Turned off '$($p.DisplayName)' ($($p.RegistryKeyword)) on '$($Item.Name)' (was '$($p.DisplayValue)')."
                 $changed = $true
@@ -685,8 +709,7 @@ function Disable-PowerSaving {
         if ($pm -and [string]$pm.AllowComputerToTurnOffDevice -eq 'Enabled') {
             if ($PSCmdlet.ShouldProcess($Item.Name, 'Do not allow the computer to turn off this device')) {
                 try {
-                    Add-OriginalSetting -PermanentMac $Item.PermanentMac -Description $Item.Description `
-                        -Kind PowerManagement -Keyword 'AllowComputerToTurnOffDevice' -OldValue 'Enabled'
+                    Add-OriginalSetting -Item $Item -Kind PowerManagement -Keyword 'AllowComputerToTurnOffDevice' -OldValue 'Enabled'
                     Set-NetAdapterPowerManagement -Name $Item.Name -AllowComputerToTurnOffDevice Disabled -NoRestart -ErrorAction Stop
                     Write-Log "Cleared 'Allow the computer to turn off this device' on '$($Item.Name)'."
                     $changed = $true
@@ -830,8 +853,18 @@ function Invoke-HealthCheck {
 #endregion
 
 #region ------------------------------------------------------------- Entry point
-$script:Config = Get-Config -Path $ConfigPath
 $script:LogFile = $null
+$script:State = $null
+try {
+    $script:Config = Get-Config -Path $ConfigPath
+}
+catch {
+    # The config is broken: write the error to the default log, then stop.
+    $script:Config = $DefaultConfig
+    Initialize-Log -Path ([Environment]::ExpandEnvironmentVariables($DefaultConfig.LogPath)) -MaxKB $DefaultConfig.LogMaxKB
+    Write-Log -Level ERROR $_.Exception.Message
+    exit 1
+}
 $script:StateFile = [Environment]::ExpandEnvironmentVariables($script:Config.StatePath)
 
 if ($InitConfig) {
@@ -856,9 +889,16 @@ $hasLock = $false
 try {
     # Only one instance at a time (the task, the installer and a manual run
     # can start at the same time).
-    $mutex = New-Object System.Threading.Mutex($false, 'Global\DockMacSync')
-    try { $hasLock = $mutex.WaitOne(0) }
-    catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+    try {
+        $mutex = New-Object System.Threading.Mutex($false, 'Global\DockMacSync')
+        try { $hasLock = $mutex.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+    }
+    catch {
+        # The lock exists and belongs to another account (for example the task
+        # that runs as SYSTEM): that instance is running.
+        $hasLock = $false
+    }
     if (-not $hasLock) {
         Write-Log 'Another instance is running. Stop.'
         return
@@ -938,7 +978,7 @@ try {
             Write-Log "'$($target.Name)' already uses the laptop MAC."
             $expectLaptopMac = $true
         }
-        elseif ($script:Config.SkipIfLaptopAdapterUp -and $laptop -and $laptop.Status -eq 'Up') {
+        elseif ($script:Config.SkipIfLaptopAdapterUp -and $laptop -and $laptop.Status -eq 'Up' -and $laptop.MacAddress -eq $laptopMac) {
             Write-Log -Level WARN (("The built-in adapter '{0}' also has a link. The MAC is not changed, because two adapters " +
                 'with the same MAC on one network cause problems. Disconnect the built-in cable, or set SkipIfLaptopAdapterUp to false.') -f $laptop.Name)
         }
@@ -1000,7 +1040,6 @@ try {
         }
     }
 
-    Save-State
     Write-Log "----- Run end. Exit code $exitCode -----"
 }
 catch {
@@ -1008,6 +1047,8 @@ catch {
     $exitCode = 1
 }
 finally {
+    # Save the state also after an error, so recorded original values are kept.
+    if ($script:State -and $hasLock) { Save-State }
     if ($mutex) {
         if ($hasLock) { try { $mutex.ReleaseMutex() } catch { } }
         $mutex.Dispose()

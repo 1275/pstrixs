@@ -124,10 +124,17 @@ if ($RevertChanges) {
         $adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue)
         $restart = @{}
         foreach ($c in $changes) {
-            $adapter = $adapters | Where-Object { (ConvertTo-NormalizedMac ([string]$_.PermanentAddress)) -eq $c.PermanentMac } |
-                Select-Object -First 1
+            # The adapter is found by its permanent MAC, or by its PnP device ID
+            # when the driver reports no permanent MAC.
+            $adapter = $adapters | Where-Object {
+                $perm = ConvertTo-NormalizedMac ([string]$_.PermanentAddress)
+                ($c.PermanentMac -and $perm -eq $c.PermanentMac) -or
+                (-not $c.PermanentMac -and $c.PnPDeviceID -and [string]$_.PnPDeviceID -eq $c.PnPDeviceID)
+            } | Select-Object -First 1
             if (-not $adapter) {
-                Write-Warning "Adapter '$($c.Description)' ($($c.PermanentMac)) is not present. Connect the dock and run again. Not changed: $($c.Keyword)."
+                $id = $c.PermanentMac
+                if (-not $id) { $id = $c.PnPDeviceID }
+                Write-Warning "Adapter '$($c.Description)' ($id) is not present. Connect the dock and run again. Not changed: $($c.Keyword)."
                 $missing++
                 continue
             }
