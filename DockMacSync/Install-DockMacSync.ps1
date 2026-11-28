@@ -131,10 +131,18 @@ function Set-SecureFolderAcl {
         Inheritance from the parent folder is removed. Files in the folder
         inherit these rules.
         SIDs are used, so this works with all Windows languages.
-        The current ACL is the start point, so the owner does not change.
+        The owner is set to Administrators. A folder that is a link is refused.
     #>
     param([string]$Path)
+    # A link (junction or symbolic link) could send the files that the task
+    # writes as SYSTEM to another place: refuse it.
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "The folder '$Path' is a link (junction or symbolic link). Remove it, then run the installer again."
+    }
     $acl = Get-Acl -LiteralPath $Path
+    # Owner = Administrators. If a normal user made the folder before, that
+    # user is no longer the owner and cannot change the rules again.
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
     # Stop inheritance and remove the inherited rules.
     $acl.SetAccessRuleProtection($true, $false)
     # Remove all explicit rules (for example CREATOR OWNER).
